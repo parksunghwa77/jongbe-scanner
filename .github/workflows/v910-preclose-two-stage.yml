@@ -1,0 +1,194 @@
+name: Jongbe V9.1 two-stage preclose comparison (test only)
+
+# Test-branch push only. Two separate manual commits are necessary at 14:30 / 15:10 KST.
+# Schedule in nondefault branch does not fire. No site/account/order changes.
+on:
+  push:
+    branches: [v8.8.4-test]
+    paths:
+      - '.github/workflows/v910-preclose-two-stage.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: jongbe-v910-two-stage
+  cancel-in-progress: false
+
+jobs:
+  compare-preclose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NHPLUG_APP_KEY: ${{ secrets.NAMUH_APP_KEY }}
+      NHPLUG_APP_SECRET: ${{ secrets.NAMUH_APP_SECRET_KEY }}
+      NHPLUG_BASE_URL: https://api.nhplug.com:8443
+      NHPLUG_AUTH_URL: https://api.nhplug.com:8443
+      NHPLUG_RATE_LIMIT: '2'
+      GH_TOKEN: ${{ github.token }}
+      REPOSITORY: ${{ github.repository }}
+      RUN_ID: ${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install read-only SDK, exchange calendar and YAML parser
+        run: python -m pip install --disable-pip-version-check 'nhplug==0.4.1' 'exchange-calendars>=4.9,<5' pandas 'PyYAML>=6,<7'
+      - name: Run first or final checkpoint using frozen V9.0 scoring
+        id: scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p v910-report
+          cat > /tmp/v910_run.py <<'PY'
+          """Read-only two-pass observation; exact V9.0 scoring loaded from checked-out YAML."""
+          import json, os, re, time, io, zipfile, urllib.request, urllib.error
+          from datetime import datetime
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+          import yaml
+          import exchange_calendars as ec
+
+          KST=ZoneInfo('Asia/Seoul')
+          OUT=Path('v910-report')
+          OUT.mkdir(exist_ok=True)
+          PREFIX='jongbe-v910-first-'
+
+          def load_frozen_v900():
+              path=Path('.github/workflows/v900-intraday-score-pilot.yml')
+              wf=yaml.safe_load(path.read_text(encoding='utf8'))
+              steps=wf['jobs']['intraday-score-pilot']['steps']
+              matches=[x for x in steps if x.get('name')=='Validate research score algorithm and observe only during market hours']
+              if len(matches)!=1:raise RuntimeError('V9.0 baseline step changed')
+              s=matches[0]['run']
+              start="cat > /tmp/v900_preclose.py <<'PY_V900'\n"
+              end='\nPY_V900\n'
+              if s.count(start)!=1 or s.count(end)!=1:raise RuntimeError('V9.0 source extraction mismatch')
+              src=s.split(start,1)[1].split(end,1)[0]
+              namespace={'__name__':'v910_imported_v900'}
+              exec(compile(src,str(path),'exec'),namespace)
+              namespace['selftest']()
+              return namespace
+
+          def latest_first_snapshot(session):
+              """Download only today's completed FIRST checkpoint artifact. No fabricated fallback."""
+              repo=os.environ['REPOSITORY'];token=os.environ.get('GH_TOKEN','')
+              if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo) or not token:return None
+              url=f'https://api.github.com/repos/{repo}/actions/artifacts?per_page=100'
+              headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'jongbe-v910-readonly'}
+              try:
+                  req=urllib.request.Request(url,headers=headers)
+                  with urllib.request.urlopen(req,timeout=18) as response:obj=json.load(response)
+                  matches=[a for a in obj.get('artifacts',[]) if a.get('name','').startswith(PREFIX+session+'-') and not a.get('expired')]
+                  matches.sort(key=lambda a:a.get('created_at',''),reverse=True)
+                  for artifact in matches:
+                      req=urllib.request.Request(artifact['archive_download_url'],headers=headers)
+                      with urllib.request.urlopen(req,timeout=20) as response:blob=response.read(2_000_000)
+                      with zipfile.ZipFile(io.BytesIO(blob)) as z:
+                          files=[n for n in z.namelist() if n.endswith('status.json')]
+                          if len(files)!=1:continue
+                          previous=json.loads(z.read(files[0]))
+                      if previous.get('session')==session and previous.get('phase')=='FIRST' and previous.get('schema')=='jongbe-v910-v1':
+                          return previous
+              except (ValueError,KeyError,OSError,urllib.error.URLError,zipfile.BadZipFile) as e:
+                  print('Previous FIRST artifact could not be read; comparison unavailable')
+              return None
+
+          def emit(record,rows):
+              phase=(record.get('phase') or 'outside').lower()
+              name=f'jongbe-v910-{phase}-{record["session"]}-{os.environ["RUN_ID"]}'
+              with open(os.environ['GITHUB_OUTPUT'],'a',encoding='utf8') as out:out.write('artifact_name='+name+'\n')
+              (OUT/'status.json').write_text(json.dumps(record,ensure_ascii=False,indent=2)+'\n',encoding='utf8')
+              with open(os.environ.get('GITHUB_STEP_SUMMARY','/tmp/v910-summary.md'),'a',encoding='utf8') as f:f.write('\n'.join(rows)+'\n')
+
+          def phase_at(now):
+              minute=now.hour*60+now.minute
+              if 14*60+20<=minute<14*60+55:return 'FIRST'
+              if 15*60+5<=minute<15*60+13:return 'FINAL'
+              return None
+
+          def run():
+              now=datetime.now(KST);today=now.date().isoformat();phase=phase_at(now)
+              record={'schema':'jongbe-v910-v1','session':today,'phase':phase,'started_kst':now.isoformat(timespec='seconds'),
+                      'status':'NOT_RUN','orders_sent':False,'read_only':True,'operating_website_changed':False,
+                      'market_breadth':'UNAVAILABLE_30_STOCK_SAMPLE','decision':'관망/검증필요 (매수 신호 아님)'}
+              if not ec.get_calendar('XKRX').is_session(today) or phase is None:
+                  record['status']='OUTSIDE_CHECKPOINT_OR_CLOSED'
+                  emit(record,['### V9.1 장 마감 전 2회 관찰 (연구용)',
+                    '- 실행 구간: **1차 14:20~14:54**, **최종 15:05~15:12 KST**. 휴장일·구간 외에는 조회하지 않음.',
+                    '- 테스트 브랜치에서 push를 두 번 해야 함. 예약 자동 실행 아님.',
+                    '- 운영 사이트·계좌·주문 영향 없음.'])
+                  return
+              if not (os.getenv('NHPLUG_APP_KEY') and os.getenv('NHPLUG_APP_SECRET')):
+                  raise RuntimeError('NH API credentials not set')
+              v=load_frozen_v900()
+              from nhplug import call
+              selected=v['codes']();candidates=[];rejected={};usable=0;attempted=0
+              cutoff=15*60+13 if phase=='FINAL' else 14*60+55
+              for code in selected:
+                  t=datetime.now(KST)
+                  if t.hour*60+t.minute>=cutoff:
+                      record['cutoff_reached']=True
+                      break
+                  attempted+=1
+                  try:
+                      hist=v['daily_history'](call('/krstock/quote/v1/currentDaily',{'market_cd':'KRX','iem_cd':code,'array_cnt':'260','view_main_yn':'Y'}),today)
+                      bar=v['provisional_bar'](call('/krstock/quote/v1/currentPrice',{'iem_cd':code,'market_cd':'UNT'}),today)
+                      if bar is None or len(hist)<220 or (now.date()-datetime.fromisoformat(hist[-1][0]).date()).days>7:
+                          why='DATA_MISSING_OR_STALE'
+                      else:
+                          usable+=1
+                          score,why=v['score'](hist+[bar])
+                          if why is None:
+                              candidates.append({'code':code,'type':score['type'],'score':score['score'],
+                                 'observed_kst':datetime.now(KST).isoformat(timespec='seconds')})
+                      if why:rejected[why]=rejected.get(why,0)+1
+                  except Exception:
+                      rejected['API_OR_PARSE_ERROR']=rejected.get('API_OR_PARSE_ERROR',0)+1
+                  time.sleep(.6)
+              candidates.sort(key=lambda x:(-x['score'],x['code']))
+              record.update(status='OBSERVATION_ONLY',completed_kst=datetime.now(KST).isoformat(timespec='seconds'),
+                  attempted=attempted,universe_size=len(selected),usable=usable,scored=len(candidates),rejected=rejected,candidates=candidates)
+              lines=[f'### V9.1 {"1차" if phase=="FIRST" else "최종"} 잠정 점수 관찰 (매매 신호 아님)',
+                 f'- 조회 시각: {record["started_kst"]} ~ {record["completed_kst"]}',
+                 f'- 조회 {attempted}/{len(selected)}종목, OHLCV 유효 {usable}종목, 점수 산출 {len(candidates)}종목',
+                 f'- 제외 이유: {json.dumps(rejected,ensure_ascii=False)}',
+                 '- **시장 관망 판단: 검증 필요 / 기본 관망.** 시장 전체 300종목 강도 미확인.',
+                 '- 기존 V9.0 잠정 점수 계산을 재사용; KRX 일봉과 UNT 현재가 출처·체결시각 일치 미검증.',
+                 '- 서버 조회 시각은 실제 체결시각이 아님. 주문/계좌 접근 없음.',
+                 '| 코드 | 유형 | 잠정점수 | 서버조회 KST |','|---|---|---:|---|']
+              lines.extend(f'| {x["code"]} | {"바닥반등" if x["type"]=="rebound" else "추세돌파"} | {x["score"]} | {x["observed_kst"][11:19]} |' for x in candidates)
+              if phase=='FINAL':
+                  previous=latest_first_snapshot(today)
+                  if previous is None:
+                      record['comparison']='FIRST_SNAPSHOT_NOT_FOUND'
+                      lines.append('- **1차 기록을 찾지 못해 점수 변화 비교 불가. 최종 단독 관찰만 수행.**')
+                  else:
+                      before={x['code']:x for x in previous.get('candidates',[])}
+                      after={x['code']:x for x in candidates}
+                      overlap=sorted(set(before)&set(after))
+                      new=sorted(set(after)-set(before));removed=sorted(set(before)-set(after))
+                      record['comparison']={'overlap':len(overlap),'new':len(new),'removed':len(removed)}
+                      lines += ['', '#### 1차 대비 최종 점수 변화 (같은 종목만)',
+                                f'- 공통 {len(overlap)} / 새로 점수 산출 {len(new)} / 최종 점수 미산출 {len(removed)}',
+                                '| 코드 | 1차 | 최종 | 변화 |','|---|---:|---:|---:|']
+                      lines.extend(f'| {c} | {before[c]["score"]} | {after[c]["score"]} | {after[c]["score"]-before[c]["score"]:+d} |' for c in overlap)
+                      lines.append('- 새로 산출/제외된 종목은 **동일 후보 신호 유지**로 간주하지 않음.')
+              emit(record,lines)
+
+          if __name__=='__main__':run()
+          PY
+          python -m py_compile /tmp/v910_run.py
+          python /tmp/v910_run.py
+      - name: Upload metadata only (no licensed raw quotes)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.scan.outputs.artifact_name }}
+          path: v910-report/status.json
+          if-no-files-found: warn
+          retention-days: 14
