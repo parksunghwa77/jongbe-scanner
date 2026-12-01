@@ -173,7 +173,7 @@ jobs:
                       overlap=sorted(set(before)&set(after))
                       new=sorted(set(after)-set(before));removed=sorted(set(before)-set(after))
                       record['comparison']={'overlap':len(overlap),'new':len(new),'removed':len(removed)}
-                      lines += ['', '#### 1차 대비 최종 점수 변화 (같은 종목만)',
+            ㅁ          lines += ['', '#### 1차 대비 최종 점수 변화 (같은 종목만)',
                                 f'- 공통 {len(overlap)} / 새로 점수 산출 {len(new)} / 최종 점수 미산출 {len(removed)}',
                                 '| 코드 | 1차 | 최종 | 변화 |','|---|---:|---:|---:|']
                       lines.extend(f'| {c} | {before[c]["score"]} | {after[c]["score"]} | {after[c]["score"]-before[c]["score"]:+d} |' for c in overlap)
@@ -192,3 +192,4 @@ jobs:
           path: v910-report/status.json
           if-no-files-found: warn
           retention-days: 14
+          # 2026-12-01 FINAL test
