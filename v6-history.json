@@ -1675,6 +1675,342 @@
           "caution": ""
         }
       ]
+    },
+    {
+      "session_date": "2026-12-04",
+      "generated_kst": "2026-12-04 15:09 KST",
+      "rows": [
+        {
+          "code": "084695",
+          "name": "대상홀딩스우",
+          "score": 80,
+          "caution": ""
+        },
+        {
+          "code": "439090",
+          "name": "마녀공장",
+          "score": 70,
+          "caution": ""
+        },
+        {
+          "code": "208640",
+          "name": "썸에이지",
+          "score": 60,
+          "caution": ""
+        },
+        {
+          "code": "134380",
+          "name": "미원화학",
+          "score": 55,
+          "caution": ""
+        },
+        {
+          "code": "000640",
+          "name": "동아제약",
+          "score": 50,
+          "caution": ""
+        },
+        {
+          "code": "005300",
+          "name": "롯데칠성",
+          "score": 50,
+          "caution": ""
+        },
+        {
+          "code": "237820",
+          "name": "플레이디",
+          "score": 50,
+          "caution": ""
+        },
+        {
+          "code": "236810",
+          "name": "엔비티",
+          "score": 50,
+          "caution": ""
+        },
+        {
+          "code": "032080",
+          "name": "아즈텍WB",
+          "score": 50,
+          "caution": ""
+        },
+        {
+          "code": "000660",
+          "name": "SK하이닉스",
+          "score": 45,
+          "caution": ""
+        },
+        {
+          "code": "005930",
+          "name": "삼성전자",
+          "score": 45,
+          "caution": ""
+        },
+        {
+          "code": "009150",
+          "name": "삼성전기",
+          "score": 45,
+          "caution": ""
+        },
+        {
+          "code": "006400",
+          "name": "삼성SDI",
+          "score": 45,
+          "caution": ""
+        },
+        {
+          "code": "010120",
+          "name": "LS ELECTRIC",
+          "score": 45,
+          "caution": ""
+        },
+        {
+          "code": "298040",
+          "name": "효성중공업",
+          "score": 45,
+          "caution": ""
+        },
+        {
+          "code": "267260",
+          "name": "HD현대일렉트릭",
+          "score": 45,
+          "caution": ""
+        },
+        {
+          "code": "000150",
+          "name": "두산",
+          "score": 45,
+          "caution": ""
+        },
+        {
+          "code": "042700",
+          "name": "한미반도체",
+          "score": 45,
+          "caution": ""
+        },
+        {
+          "code": "035420",
+          "name": "NAVER",
+          "score": 45,
+          "caution": ""
+        },
+        {
+          "code": "105560",
+          "name": "KB금융",
+          "score": 45,
+          "caution": ""
+        },
+        {
+          "code": "403870",
+          "name": "HPSP",
+          "score": 45,
+          "caution": ""
+        },
+        {
+          "code": "095610",
+          "name": "테스",
+          "score": 45,
+          "caution": ""
+        },
+        {
+          "code": "240810",
+          "name": "원익IPS",
+          "score": 35,
+          "caution": ""
+        },
+        {
+          "code": "006260",
+          "name": "LS",
+          "score": 35,
+          "caution": ""
+        },
+        {
+          "code": "006340",
+          "name": "대원전선",
+          "score": 35,
+          "caution": ""
+        },
+        {
+          "code": "042000",
+          "name": "카페24",
+          "score": 35,
+          "caution": ""
+        },
+        {
+          "code": "042370",
+          "name": "비츠로테크",
+          "score": 35,
+          "caution": ""
+        },
+        {
+          "code": "018880",
+          "name": "한온시스템",
+          "score": 35,
+          "caution": ""
+        },
+        {
+          "code": "024840",
+          "name": "KBI메탈",
+          "score": 35,
+          "caution": ""
+        },
+        {
+          "code": "250060",
+          "name": "모비스",
+          "score": 35,
+          "caution": ""
+        },
+        {
+          "code": "060900",
+          "name": "에이전트AI",
+          "score": 35,
+          "caution": ""
+        },
+        {
+          "code": "029460",
+          "name": "케이씨",
+          "score": 35,
+          "caution": ""
+        },
+        {
+          "code": "310200",
+          "name": "애니플러스",
+          "score": 35,
+          "caution": ""
+        },
+        {
+          "code": "372320",
+          "name": "큐로셀",
+          "score": 35,
+          "caution": ""
+        },
+        {
+          "code": "007610",
+          "name": "선도전기",
+          "score": 35,
+          "caution": ""
+        },
+        {
+          "code": "134580",
+          "name": "엔키AX",
+          "score": 35,
+          "caution": ""
+        },
+        {
+          "code": "002900",
+          "name": "TYM",
+          "score": 35,
+          "caution": ""
+        },
+        {
+          "code": "052020",
+          "name": "에스티큐브",
+          "score": 35,
+          "caution": ""
+        },
+        {
+          "code": "481070",
+          "name": "에이유브랜즈",
+          "score": 35,
+          "caution": ""
+        },
+        {
+          "code": "010280",
+          "name": "아이티센엔텍",
+          "score": 35,
+          "caution": ""
+        },
+        {
+          "code": "214420",
+          "name": "토니모리",
+          "score": 35,
+          "caution": ""
+        },
+        {
+          "code": "950130",
+          "name": "엑세스바이오",
+          "score": 35,
+          "caution": ""
+        },
+        {
+          "code": "097950",
+          "name": "CJ제일제당",
+          "score": 25,
+          "caution": ""
+        },
+        {
+          "code": "200670",
+          "name": "휴메딕스",
+          "score": 25,
+          "caution": ""
+        },
+        {
+          "code": "084110",
+          "name": "휴온스글로벌",
+          "score": 25,
+          "caution": ""
+        },
+        {
+          "code": "000140",
+          "name": "하이트진로홀딩스",
+          "score": 25,
+          "caution": ""
+        },
+        {
+          "code": "413640",
+          "name": "비아이매트릭스",
+          "score": 25,
+          "caution": ""
+        },
+        {
+          "code": "003120",
+          "name": "일성아이에스",
+          "score": 25,
+          "caution": ""
+        },
+        {
+          "code": "030720",
+          "name": "동원수산",
+          "score": 25,
+          "caution": ""
+        },
+        {
+          "code": "134060",
+          "name": "이퓨쳐",
+          "score": 25,
+          "caution": ""
+        },
+        {
+          "code": "007720",
+          "name": "소노스퀘어",
+          "score": 25,
+          "caution": ""
+        },
+        {
+          "code": "015710",
+          "name": "코콤",
+          "score": 25,
+          "caution": ""
+        },
+        {
+          "code": "160550",
+          "name": "NEW",
+          "score": 25,
+          "caution": ""
+        },
+        {
+          "code": "332370",
+          "name": "아이디피",
+          "score": 25,
+          "caution": ""
+        },
+        {
+          "code": "006345",
+          "name": "대원전선우",
+          "score": 10,
+          "caution": "급변 위험"
+        }
+      ]
     }
   ]
 }
