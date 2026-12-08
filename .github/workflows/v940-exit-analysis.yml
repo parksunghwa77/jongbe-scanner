@@ -17,7 +17,7 @@ concurrency:
 jobs:
   exit-analysis:
     runs-on: ubuntu-latest
-    timeout-minutes: 170
+    timeout-minutes: 260
     env:
       NHPLUG_APP_KEY: ${{ secrets.NAMUH_APP_KEY }}
       NHPLUG_APP_SECRET: ${{ secrets.NAMUH_APP_SECRET_KEY }}
@@ -53,7 +53,9 @@ jobs:
           ENTRY = os.environ.get('ENTRY_SESSION', '2026-12-08')
           SOURCE_RUN = os.environ.get('SOURCE_RUN_ID', '47999606618')
           COST = 0.25  # illustrative round-trip cost, percentage points
-          TIMES = ['09:00', '09:05', '09:15', '09:30', '10:00', '11:00']
+          AM_TIMES = ['09:00', '09:05', '09:15', '09:30', '10:00', '11:00']
+          PM_TIMES = ['12:00', '13:00', '14:00', '15:00', '15:20']
+          TIMES = AM_TIMES + PM_TIMES + ['15:30']
 
           def now():
               return datetime.now(KST)
@@ -185,6 +187,39 @@ jobs:
               print(f'{label}: {valid}/{len(rows)} valid',flush=True)
               return rec
 
+          def load_snapshots(target,candidates):
+              repo=os.environ['REPOSITORY']
+              expected={c['code']:c['score'] for c in candidates}
+              seen={}
+              runs=json.loads(gh('run','list','--repo',repo,'--workflow','v940-exit-analysis.yml',
+                                 '--branch','v9.4-test','--status','success','--limit','30',
+                                 '--json','databaseId,createdAt'))
+              for run in runs:
+                  if len(seen)==len(AM_TIMES)+len(PM_TIMES):
+                      break
+                  if datetime.fromisoformat(run['createdAt'].replace('Z','+00:00')).astimezone(KST).date().isoformat()!=target:
+                      continue
+                  try:
+                      with tempfile.TemporaryDirectory() as tmp:
+                          gh('run','download',str(run['databaseId']),'--repo',repo,
+                             '--pattern','jongbe-v940-exit-*','--dir',tmp)
+                          for p in Path(tmp).rglob('snapshot-*.json'):
+                              obj=json.loads(p.read_text())
+                              label=obj.get('label')
+                              if (label not in AM_TIMES+PM_TIMES or label in seen
+                                  or obj.get('entry_session')!=ENTRY or obj.get('exit_session')!=target
+                                  or obj.get('source_run')!=SOURCE_RUN or obj.get('mode')!='quote'
+                                  or obj.get('cost_assumption_pct')!=COST):
+                                  continue
+                              rows=obj['rows']
+                              if len(rows)!=len(expected) or {r['code']:r['score'] for r in rows}!=expected:
+                                  continue
+                              seen[label]=obj
+                              save('snapshot-'+label.replace(':',''),obj)
+                  except Exception as e:
+                      print('Prior snapshot read error:',type(e).__name__,flush=True)
+              return list(seen.values())
+
           def selftest():
               assert session_date('26/12/08')=='2026-12-08'
               assert ret(103,100)==3
@@ -207,6 +242,8 @@ jobs:
                   mode='baseline'
               elif today==target and '08:30'<=hh<'11:02':
                   mode='morning'
+              elif today==target and '11:40'<=hh<'15:20':
+                  mode='afternoon'
               elif today==target and hh>='17:00':
                   mode='close'
               else:
@@ -238,10 +275,13 @@ jobs:
               if mode=='baseline':
                   return
               if mode=='close':
-                  collect(call,candidates,bases,'15:30',target,'close')
+                  close=collect(call,candidates,bases,'15:30',target,'close')
+                  snaps=load_snapshots(target,candidates)+[close]
+                  analyze(candidates,snaps,TIMES,target,'full-day')
                   return
-              snaps=[]; missed=[]
-              for label in TIMES:
+              slots=AM_TIMES if mode=='morning' else PM_TIMES
+              snaps=[]
+              for label in slots:
                   h,m=map(int,label.split(':'))
                   when=datetime.combine(date.fromisoformat(target),datetime.min.time(),tzinfo=KST).replace(hour=h,minute=m)
                   # Opening value is retrieved from open field after opening, not a 09:00 tick.
@@ -249,11 +289,15 @@ jobs:
                       when+=timedelta(seconds=30)
                   delay=(when-now()).total_seconds()
                   if delay < -120:
-                      missed.append(label)
                       continue
                   if delay>0:
                       time.sleep(delay)
                   snaps.append(collect(call,candidates,bases,label,target,'quote'))
+              analyze(candidates,snaps,slots,target,mode)
+
+          def analyze(candidates,snaps,slots,target,mode):
+              snaps.sort(key=lambda x:x['label'])
+              missed=[label for label in slots if not any(s['label']==label for s in snaps)]
               out=[]
               for c in candidates:
                   samples=[(s['label'],r) for s in snaps for r in s['rows'] if r['code']==c['code'] and r['return_pct'] is not None]
@@ -273,10 +317,21 @@ jobs:
                   out.append(dict(c,sampled_high_pct=hi[1]['return_pct'],sampled_high_label=hi[0],
                                   sampled_low_pct=lo[1]['return_pct'],sampled_low_label=lo[0],
                                   sampled_peak_drawdown_pct=round(dd,4),rules=rules,sample_count=len(samples)))
-              save('morning-analysis',{'entry_session':ENTRY,'exit_session':target,'missed_slots':missed,
+              save(mode+'-analysis',{'entry_session':ENTRY,'exit_session':target,'source_run':SOURCE_RUN,'missed_slots':missed,
                                       'rows':out,'orders_sent':False,'note':'Sampled observations only; not tick highs or executable fills.'})
-              summary(['### 오전 관찰 요약',f'- 기록된 시간대: {len(snaps)}/{len(TIMES)}',f'- 누락 시간대: {", ".join(missed) or "없음"}',
-                       '- 최고·최저 및 손절/익절은 관측 표본 기준이며 실제 체결 및 장중 극값이 아님.'])
+              summary([f'### {mode} 관찰 요약',f'- 기록된 시간대: {len(snaps)}/{len(slots)}',f'- 누락 시간대: {", ".join(missed) or "없음"}',
+                       '- 최고·최저 및 손절/익절은 관측 표본 기준이며 실제 체결 및 장중 극값이 아님.',
+                       '- 누락 시간대가 있으면 결과는 불완전한 표본으로 해석해야 함.'])
+              lines=['### 시간대별 수익률 비교 (75점 이상, 관측값 기준)',
+                     '| 시간 | 유효 수 | 평균 수익률 | 비용 차감 평균 | 비용 차감 승률 |',
+                     '|---|---:|---:|---:|---:|']
+              for snap in snaps:
+                  rr=[r['return_pct'] for r in snap['rows'] if r['score']>=75 and r.get('return_pct') is not None]
+                  if rr:
+                      lines.append(f'| {snap["label"]} | {len(rr)} | {statistics.mean(rr):.2f}% | {statistics.mean(rr)-COST:.2f}% | {100*sum(x>COST for x in rr)/len(rr):.1f}% |')
+                  else:
+                      lines.append(f'| {snap["label"]} | 0 | - | - | - |')
+              summary(lines)
 
           if __name__=='__main__':
               main()
@@ -292,4 +347,4 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-# 2026-12-08 V9.4 baseline test
+# 2026-12-08 V9.4 regular-session expansion
