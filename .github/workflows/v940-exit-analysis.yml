@@ -347,4 +347,4 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-# 2026-12-09 종가 통합 test
+# 2026-12-09 종가 통합 test 2
