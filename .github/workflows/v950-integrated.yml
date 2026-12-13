@@ -1,0 +1,733 @@
+name: Jongbe V9.5 integrated observation (test only)
+
+# This file is a proposed test workflow, not an order engine.
+# Scheduled workflows run only on the default branch; test with push on v9.5-test.
+on:
+  push:
+    branches: [v9.5-test]
+    paths: ['.github/workflows/v950-integrated.yml']
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Selftest, scan, or exit (strict KST time windows)'
+        type: choice
+        options: [selftest, scan, exit]
+        default: selftest
+  schedule:
+    - cron: '30 23 * * 0-4'
+    - cron: '40 2 * * 1-5'
+    - cron: '30 5 * * 1-5'
+    - cron: '50 5 * * 1-5'
+    - cron: '5 6 * * 1-5'
+    - cron: '5 8 * * 1-5'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      scan: ${{ steps.mode.outputs.scan }}
+      exit: ${{ steps.mode.outputs.exit }}
+    steps:
+      - id: mode
+        name: Select requested phase
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          CRON: ${{ github.event.schedule }}
+          INPUT: ${{ inputs.mode }}
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          python - <<'PY'
+          import os
+          event=os.environ['EVENT']
+          scan=exit_mode=''
+          if event=='schedule':
+              mapping={'30 23 * * 0-4':('', 'morning'), '40 2 * * 1-5':('', 'afternoon'),
+                       '30 5 * * 1-5':('FIRST',''), '50 5 * * 1-5':('SECOND',''),
+                       '5 6 * * 1-5':('FINAL',''), '5 8 * * 1-5':('', 'endofday')}
+              scan,exit_mode=mapping[os.environ['CRON']]
+          else:
+              msg=os.environ.get('MESSAGE','').lower()
+              mode=os.environ.get('INPUT','') if event=='workflow_dispatch' else ('scan' if '[scan]' in msg else 'exit' if '[exit]' in msg else 'selftest')
+              if mode=='scan': scan='AUTO'
+              elif mode=='exit': exit_mode='auto'
+              else: scan='SELFTEST'; exit_mode='SELFTEST'
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+              f.write(f'scan={scan}\nexit={exit_mode}\n')
+          PY
+
+  scan:
+    needs: plan
+    if: needs.plan.outputs.scan != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: v950-scan-${{ github.ref }}
+      cancel-in-progress: false
+    env:
+      NHPLUG_APP_KEY: ${{ secrets.NAMUH_APP_KEY }}
+      NHPLUG_APP_SECRET: ${{ secrets.NAMUH_APP_SECRET_KEY }}
+      NHPLUG_BASE_URL: https://api.nhplug.com:8443
+      NHPLUG_AUTH_URL: https://api.nhplug.com:8443
+      NHPLUG_RATE_LIMIT: '2'
+      GH_TOKEN: ${{ github.token }}
+      REPOSITORY: ${{ github.repository }}
+      RUN_ID: ${{ github.run_id }}
+      V950_SCAN: ${{ needs.plan.outputs.scan }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: pip install 'nhplug==0.4.1' 'exchange-calendars>=4.9,<5' pandas 'PyYAML>=6,<7'
+      - name: Scan and compare
+        id: scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p v950-scan
+          cat > /tmp/v950_scan.py <<'PY'
+          BASELINE_SOURCE = '"""V9.0 intraday provisional 100 point pilot; no orders, no raw price publication."""\nimport json, os, re, time, math, statistics\nfrom datetime import datetime, date\nfrom pathlib import Path\nfrom zoneinfo import ZoneInfo\n\nKST=ZoneInfo(\'Asia/Seoul\')\nOUT=Path(\'v900-pilot\')\nOUT.mkdir(exist_ok=True)\nBASE=[\'005930\',\'000660\',\'009150\',\'042700\',\'403870\',\'240810\',\'095610\',\'084110\',\'200670\',\'035420\',\'006400\',\'105560\']\n\ndef n(value, positive=False):\n    if value is None or isinstance(value,bool):return None\n    s=str(value).replace(\',\',\'\').strip()\n    if not re.fullmatch(r\'\\d{1,15}(?:\\.\\d{1,6})?\',s):return None\n    v=float(s)\n    return v if math.isfinite(v) and (v>0 if positive else v>=0) else None\n\ndef parse_date(v):\n    for fmt in (\'%y/%m/%d\',\'%Y-%m-%d\',\'%Y%m%d\',\'%Y/%m/%d\',\'%y%m%d\'):\n        try:\n            d=datetime.strptime(str(v or \'\').strip(),fmt).date()\n            if date(2020,1,1)<=d<=date(2032,12,31):return d.isoformat()\n        except ValueError:pass\n    return None\n\ndef daily_history(resp, today):\n    src=resp.get(\'Output_0\') if isinstance(resp,dict) else None\n    if isinstance(src,dict):src=[src]\n    if not isinstance(src,list):return []\n    values={};conflict=False\n    for x in src:\n        if not isinstance(x,dict):continue\n        d=parse_date(x.get(\'bsop_date\'))\n        if not d or d>=today:continue\n        o=n(x.get(\'stck_oprc\'),True); h=n(x.get(\'stck_hgpr\'),True)\n        l=n(x.get(\'stck_lwpr\'),True); c=n(x.get(\'stck_clpr\'),True); v=n(x.get(\'acml_vol\'))\n        if None in (o,h,l,c,v) or not l<=min(o,c)<=max(o,c)<=h:continue\n        bar=[d,o,h,l,c,v]\n        if d in values and values[d]!=bar:conflict=True\n        values[d]=bar\n    if conflict:return []\n    return [values[d] for d in sorted(values)]\n\ndef provisional_bar(resp,today):\n    src=resp.get(\'Output_0\') if isinstance(resp,dict) else None\n    if isinstance(src,list):src=src[0] if src else None\n    if not isinstance(src,dict):return None\n    o=n(src.get(\'stck_oprc\'),True);h=n(src.get(\'stck_hgpr\'),True)\n    l=n(src.get(\'stck_lwpr\'),True);c=n(src.get(\'stck_prpr\'),True);v=n(src.get(\'acml_vol\'))\n    if None in (o,h,l,c,v) or not l<=min(o,c)<=max(o,c)<=h:return None\n    return [today,o,h,l,c,v]\n\ndef heikin(b):\n    result=[]\n    for x in b:\n        close=(x[1]+x[2]+x[3]+x[4])/4\n        op=(result[-1][0]+result[-1][1])/2 if result else (x[1]+x[4])/2\n        result.append((op,close))\n    return result\n\ndef score(b):\n    """Same V8.9.3 five components but last daily bar is provisional intraday."""\n    if len(b)<221:return None,\'HISTORY_LT_220\'\n    i=len(b)-1\n    c,o,vol=b[i][4],b[i][1],b[i][5]\n    closes=[x[4] for x in b]\n    ma5=statistics.mean(closes[-5:]); ma20=statistics.mean(closes[-20:]); ma200=statistics.mean(closes[-200:])\n    low=min(x[3] for x in b[-20:]);recent_low=min(x[3] for x in b[-6:])\n    # Score type uses original V8.9.3 rebound-first classification.\n    if low>0 and recent_low<=low*1.025 and c<=low*1.14 and c>=low*1.005: typ=\'rebound\'\n    elif c>=ma20 and ma5>=ma20:typ=\'trend\'\n    else:return None,\'UNCLASSIFIED\'\n    vol20=statistics.mean(x[5] for x in b[-21:-1]);vr=vol/vol20 if vol20>0 else None\n    dist=c/ma20-1 if ma20>0 else None\n    turnover=c*vol\n    if vr is None or dist is None or not all(map(math.isfinite,[c,o,vol,ma5,ma20,ma200,vr,dist,turnover])) or c<=0 or vol20<=0 or turnover<5e9 or vr>4 or abs(dist)>0.15:\n        return None,\'HARD_VETO\'\n    h=heikin(b); cur,prev=h[-1],h[-2]\n    turn=prev[1]<prev[0] and cur[1]>cur[0]\n    ha_bull=cur[1]>cur[0]\n    previous_high=max(x[2] for x in b[-21:-1]);prior_low=min(x[3] for x in b[-21:-1]);prior_close=b[-2][4]\n    points=0\n    points+=20 if turn else 12 if ha_bull else 0\n    points+=20 if 1.3<=vr<=2.5 else 12 if 1<=vr<=3 else 5 if .7<=vr<=3 else 0\n    points+=20 if c>=ma5 else 10 if c>=ma5*.985 else 0\n    if typ==\'trend\':\n        points+=20 if ma5>=ma20 and c>=ma20 else 10 if c>=ma20 else 0\n        points+=20 if c>previous_high else 12 if c>=ma200 and c>=prior_close else 6 if c>prior_close else 0\n    else:\n        hold=c>=low*1.015\n        points+=20 if c>=ma20 else 12 if c>=ma20*.97 else 6 if hold else 0\n        points+=20 if turn and c>prior_close else 12 if c>prior_close and c>=o else 6 if c>prior_low*1.03 else 0\n    return {\'type\':typ,\'score\':min(100,points),\'score60\':points>=60,\'score75\':points>=75},None\n\ndef codes():\n    result=list(BASE)\n    try:\n        obj=json.loads(Path(\'v6-scores.json\').read_text(encoding=\'utf8\'))\n        for item in obj.get(\'rows\',[]):\n            c=str(item.get(\'code\',\'\'))\n            if re.fullmatch(r\'\\d{6}\',c) and c not in result:result.append(c)\n            if len(result)>=30:break\n    except (OSError,ValueError,TypeError,AttributeError):pass\n    return result[:30]\n\ndef write_report(out,lines):\n    (OUT/\'status.json\').write_text(json.dumps(out,ensure_ascii=False,indent=2)+\'\\n\',encoding=\'utf8\')\n    with open(os.environ.get(\'GITHUB_STEP_SUMMARY\',\'/tmp/v900-summary.md\'),\'a\',encoding=\'utf8\') as f:f.write(\'\\n\'.join(lines)+\'\\n\')\n\ndef main():\n    now=datetime.now(KST);d=now.date().isoformat(); minute=now.hour*60+now.minute\n    report={\'schema\':\'jongbe-v900-provisional-score-pilot-v1\',\'session\':d,\'started_kst\':now.isoformat(timespec=\'seconds\'),\'read_only\':True,\'trade_orders\':False,\'operating_site_changed\':False,\'status\':\'not_run\',\'score_rule\':\'v893_components_intraday_provisional\',\'market_gate\':\'UNAVAILABLE_300_STOCK_BREADTH_NOT_MEASURED\',\'trade_decision\':\'OBSERVE_ONLY\'}\n    import exchange_calendars as ec\n    if not ec.get_calendar(\'XKRX\').is_session(d):\n        report[\'status\']=\'not_krx_session\';write_report(report,[\'### V9.0 장중 점수 시험판\',\'- 휴장일: 실시간 점수 산출 없음\']);return\n    if not (9*60<=minute<15*60+15):\n        report[\'status\']=\'out_of_window\';write_report(report,[\'### V9.0 장중 점수 시험판\',\'- 09:00~15:14 KST 밖에서 실행: 시세 조회 없음\',\'- 운영 사이트 및 주문 영향 없음\']);return\n    if not (os.getenv(\'NHPLUG_APP_KEY\') and os.getenv(\'NHPLUG_APP_SECRET\')):raise RuntimeError(\'NHPLUG API keys absent\')\n    from nhplug import call\n    seen=[];rejected={};success=0\n    for code in codes():\n        t=datetime.now(KST)\n        if t.hour*60+t.minute>=15*60+15:\n            report[\'cutoff_reached\']=True;break\n        try:\n            hist=daily_history(call(\'/krstock/quote/v1/currentDaily\',{\'market_cd\':\'KRX\',\'iem_cd\':code,\'array_cnt\':\'260\',\'view_main_yn\':\'Y\'}),d)\n            bar=provisional_bar(call(\'/krstock/quote/v1/currentPrice\',{\'iem_cd\':code,\'market_cd\':\'UNT\'}),d)\n            if bar is None or len(hist)<220 or (datetime.fromisoformat(hist[-1][0]).date()-date.fromisoformat(d)).days<-7:\n                rejected[\'DATA_MISSING_OR_STALE\']=rejected.get(\'DATA_MISSING_OR_STALE\',0)+1;continue\n            success+=1\n            result,why=score(hist+[bar])\n            if why:rejected[why]=rejected.get(why,0)+1\n            else:seen.append({\'code\':code,\'type\':result[\'type\'],\'score\':result[\'score\'],\'retrieved_kst\':datetime.now(KST).isoformat(timespec=\'seconds\')})\n        except Exception:\n            rejected[\'API_OR_PARSE_ERROR\']=rejected.get(\'API_OR_PARSE_ERROR\',0)+1\n        time.sleep(.6)\n    seen.sort(key=lambda x:(-x[\'score\'],x[\'code\']))\n    end=datetime.now(KST)\n    report.update(status=\'provisional_observation_only\',completed_kst=end.isoformat(timespec=\'seconds\'),universe_size=len(codes()),usable_daily_and_current=success,scored=len(seen),rejections=rejected,candidates=seen)\n    lines=[\'### V9.0 장중 잠정 100점 관찰 (매수 신호 아님)\',f\'- 조회: {report["started_kst"]} → {report["completed_kst"]}\',f\'- 대상 {len(codes())}종목 / 시세 확보 {success} / 잠정 점수 {len(seen)}\',f\'- 제외/자료 오류: {json.dumps(rejected,ensure_ascii=False)}\',\'- 점수 구성은 V8.9.3 규칙과 동일하나 마지막 봉은 UNT 장중 잠정 데이터. 확정 종가 점수와 동일하지 않음.\',\'- 시장 관망 판정: 판정불가 (30종목 표본으로 300종목 시장 breadth 검증 불가).\', \'- 정규장 KRX 일봉과 UNT 현재가의 데이터 출처가 달라 시각/장 일치 미검증.\',\'- 조회시각은 서버 현재가 체결시각이 아님. 실제 매매·주문 없음.\',\'- 공개 결과에 가격·거래량·인증정보 없음.\', \'| 종목코드 | 유형 | 잠정점수 | 조회시각(KST) |\',\'|---|---|---:|---|\']\n    lines += [f\'| {r["code"]} | {"바닥반등" if r["type"]=="rebound" else "추세돌파"} | {r["score"]} | {r["retrieved_kst"][11:19]} |\' for r in seen[:20]]\n    write_report(report,lines)\n\ndef selftest():\n    assert parse_date(\'26/11/24\')==\'2026-11-24\'\n    assert n(\'-1\') is None\n    assert provisional_bar({\'Output_0\':{\'stck_oprc\':\'100\',\'stck_hgpr\':\'105\',\'stck_lwpr\':\'99\',\'stck_prpr\':\'103\',\'acml_vol\':\'1000\'}},\'2026-11-24\')==[\'2026-11-24\',100,105,99,103,1000]\n    assert provisional_bar({\'Output_0\':{\'stck_oprc\':\'100\',\'stck_hgpr\':\'101\',\'stck_lwpr\':\'99\',\'stck_prpr\':\'103\',\'acml_vol\':\'1000\'}},\'2026-11-24\') is None\n    bars=[[f\'2026-01-{i%28+1:02}\',100,110,90,100,10000000] for i in range(225)]\n    got,err=score(bars)\n    assert err in (None,\'UNCLASSIFIED\',\'HARD_VETO\')\n    print(\'V900 SELFTEST PASS\')\n\nif __name__==\'__main__\':\n    selftest()\n    main()'
+          import os, json, time, subprocess, tempfile
+          from pathlib import Path
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          import yaml
+          import exchange_calendars as ec
+
+          KST = ZoneInfo('Asia/Seoul')
+          OUT = Path('v950-scan')
+          CODES = '''
+          005930 000660 009150 042700 403870
+          240810 095610 084110 200670 035420
+          006400 105560 425420 105740 053350
+          475240 021040 053800 042510 411080
+          200470 091580 434480 451760 083790
+          013720 364950 188040 309930 028050
+          064400 018260 092870 078350 190510
+          144960 253590 437730 089890 009900
+          491000 060720 010580 012030 156100
+          330590 079940 101930 063760 263810
+          347740 045300 131090 191420 419050
+          000270 005380 012330 005490 000810
+          032830 055550 086790 316140 138930
+          024110 015760 034020 010120 267260
+          298040 103590 010140 009540 329180
+          042660 010620 012450 047810 079550
+          064350 003490 003550 034730 066570
+          011070 011200 028260 051910 373220
+          096770 003670 247540 086520 207940
+          068270 128940 000100 196170 326030
+          '''.split()
+          assert len(CODES) == len(set(CODES)) == 100
+          assert all(c.isdigit() and len(c) == 6 for c in CODES)
+
+          def clock():
+              return datetime.now(KST)
+
+          def phase_at(now):
+              m = now.hour * 60 + now.minute
+              if 860 <= m < 880:
+                  return 'FIRST'
+              if 885 <= m < 900:
+                  return 'SECOND'
+              if 905 <= m < 913:
+                  return 'FINAL'
+              return None
+
+          def load_baseline():
+              ns = {'__name__': 'v950_baseline'}
+              exec(compile(BASELINE_SOURCE, 'embedded_v900.py', 'exec'), ns)
+              ns['selftest']()
+              return ns
+
+          def gh(args):
+              return subprocess.check_output(['gh'] + args, text=True, timeout=45)
+
+          def previous(session, phase):
+              repo = os.environ['REPOSITORY']
+              prefix = f'jongbe-v950-{phase.lower()}-{session}-'
+              try:
+                  pages = json.loads(gh([
+                      'api', '--paginate', '--slurp',
+                      f'repos/{repo}/actions/artifacts?per_page=100'
+                  ]))
+                  items = [a for page in pages for a in page.get('artifacts', [])
+                           if a['name'].startswith(prefix) and not a['expired']]
+                  items.sort(key=lambda a: a['created_at'], reverse=True)
+                  for a in items:
+                      try:
+                          run = a.get('workflow_run') or {}
+                          if run.get('head_branch') != os.environ['GITHUB_REF_NAME']:
+                              continue
+                          with tempfile.TemporaryDirectory() as d:
+                              gh(['run', 'download', str(run['id']), '--repo', repo,
+                                  '--name', a['name'], '--dir', d])
+                              obj = json.loads((Path(d) / 'status.json').read_text())
+                              if (obj.get('schema') == 'jongbe-v950-v1'
+                                  and obj.get('session') == session
+                                  and obj.get('phase') == phase
+                                  and obj.get('status') == 'OBSERVATION_ONLY'
+                                  and obj.get('universe_size') == len(CODES)
+                                  and obj.get('universe') == CODES):
+                                  return obj, 'OK'
+                      except Exception as e:
+                          print('Artifact read error:', type(e).__name__)
+                  return None, 'NO_VALID_ARTIFACT'
+              except Exception as e:
+                  return None, type(e).__name__
+
+          def emit(record, lines):
+              phase = (record.get('phase') or 'outside').lower()
+              name = (f'jongbe-v950-{phase}-{record["session"]}-'
+                      + os.environ['RUN_ID'])
+              (OUT / 'status.json').write_text(
+                  json.dumps(record, ensure_ascii=False, indent=2), encoding='utf8')
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+                  f.write('artifact_name=' + name + '\n')
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+                  f.write('\n'.join(lines) + '\n')
+
+          def run():
+              now = clock()
+              today = now.date().isoformat()
+              phase = phase_at(now)
+              expected = os.environ.get('V950_SCAN','SELFTEST')
+              if expected == 'SELFTEST' or (expected != 'AUTO' and expected != phase):
+                  phase = None
+              record = {
+                  'schema': 'jongbe-v950-v1', 'session': today, 'phase': phase,
+                  'started_kst': now.isoformat(), 'status': 'NOT_RUN',
+                  'read_only': True, 'orders_sent': False,
+                  'universe_size': len(CODES), 'universe': CODES
+              }
+              v = load_baseline()
+              if not ec.get_calendar('XKRX').is_session(today) or not phase:
+                  record['status'] = 'OFF_HOURS_SELFTEST_OK'
+                  emit(record, [
+                      '### V9.5 기본 점수 알고리즘 검사 통과', '',
+                      '- 고정 종목 목록: 100개 / 중복 없음',
+                      f'- 실시간 조회 없음 (요청: {expected}, 실제 단계: {phase})',
+                      '- 주문 및 계좌 접근 없음',
+                      '- 실제 조회·저장·비교 기능은 장중 검증 필요'
+                  ])
+                  return
+
+              from nhplug import call
+              results = {}
+              candidates = []
+              attempted = 0
+              usable = 0
+              deadline = time.monotonic() + 480
+
+              def can_query():
+                  t = clock()
+                  return time.monotonic() < deadline and t.hour * 60 + t.minute < 925
+
+              for code in CODES:
+                  if not can_query():
+                      results[code] = 'NOT_QUERIED'
+                      continue
+                  attempted += 1
+                  for attempt in range(2):
+                      if not can_query():
+                          results.setdefault(code, 'INCOMPLETE_QUERY')
+                          break
+                      try:
+                          hist = v['daily_history'](
+                              call('/krstock/quote/v1/currentDaily', {
+                                  'market_cd': 'KRX', 'iem_cd': code,
+                                  'array_cnt': '260', 'view_main_yn': 'Y'
+                              }), today)
+                          if not can_query():
+                              results[code] = 'INCOMPLETE_QUERY'
+                              break
+                          bar = v['provisional_bar'](
+                              call('/krstock/quote/v1/currentPrice', {
+                                  'iem_cd': code, 'market_cd': 'UNT'
+                              }), today)
+                          if (bar is None or len(hist) < 220
+                              or (now.date() - datetime.fromisoformat(hist[-1][0]).date()).days > 7):
+                              results[code] = 'DATA_MISSING_OR_STALE'
+                          else:
+                              score, why = v['score'](hist + [bar])
+                              usable += 1
+                              results[code] = why or 'SCORED'
+                              if why is None:
+                                  candidates.append({
+                                      'code': code, 'type': score['type'],
+                                      'score': score['score'],
+                                      'observed_kst': clock().isoformat()
+                                  })
+                          break
+                      except Exception:
+                          results[code] = 'API_OR_PARSE_ERROR'
+                          if attempt == 0 and can_query():
+                              time.sleep(1)
+                          else:
+                              break
+                  time.sleep(.6)
+
+              candidates.sort(key=lambda x: (-x['score'], x['code']))
+              record.update(status='OBSERVATION_ONLY', completed_kst=clock().isoformat(),
+                            attempted=attempted, usable=usable, candidates=candidates,
+                            results=results)
+              lines = [
+                  f'### V9.5 {phase} 잠정 점수 관찰', '',
+                  f'- 조회 시도: {attempted}/{len(CODES)}',
+                  f'- 유효: {usable}', f'- 점수 산출: {len(candidates)}',
+                  f'- 미조회: {sum(x == "NOT_QUERIED" for x in results.values())}',
+                  f'- 미완료: {sum(x == "INCOMPLETE_QUERY" for x in results.values())}',
+                  '- 매매 신호 아님 / 시장 강도 미검증', '',
+                  '| 코드 | 유형 | 점수 |', '|---|---|---:|'
+              ]
+              for x in candidates:
+                  lines.append(f'| {x["code"]} | {x["type"]} | {x["score"]} |')
+              lines += ['', '#### 조회 및 제외 상태', '']
+              for code, status in results.items():
+                  if status != 'SCORED':
+                      lines.append(f'- {code}: {status}')
+
+              snapshots = {phase: record}
+              errors = {}
+              for p in ['FIRST', 'SECOND']:
+                  if p == phase:
+                      break
+                  obj, reason = previous(today, p)
+                  if obj is not None:
+                      snapshots[p] = obj
+                  else:
+                      errors[p] = reason
+                      lines.append(f'- {p} 기록 확인 실패: {reason}')
+              record['comparison_errors'] = errors
+              if phase != 'FIRST':
+                  maps = {p: {x['code']: x['score'] for x in obj['candidates']}
+                          for p, obj in snapshots.items()}
+                  lines += ['', '#### 단계별 점수 비교', '',
+                            '| 코드 | 1차 | 2차 | 최종 | 1차 대비 |',
+                            '|---|---:|---:|---:|---:|']
+                  comparison = []
+                  for code in CODES:
+                      values = [maps.get(p, {}).get(code) for p in ['FIRST', 'SECOND', 'FINAL']]
+                      if all(x is None for x in values):
+                          continue
+                      a, b, c = values
+                      current = c if phase == 'FINAL' else b
+                      delta = current - a if current is not None and a is not None else None
+                      comparison.append({'code': code, 'first': a, 'second': b,
+                                         'final': c, 'delta': delta})
+                      cells = [str(x) if x is not None else '-' for x in values]
+                      change = f'{delta:+d}' if delta is not None else '-'
+                      lines.append(f'| {code} | {cells[0]} | {cells[1]} | {cells[2]} | {change} |')
+                  record['comparison'] = comparison
+              emit(record, lines)
+
+          assert phase_at(datetime(2026, 12, 4, 14, 30)) == 'FIRST'
+          assert phase_at(datetime(2026, 12, 4, 14, 50)) == 'SECOND'
+          assert phase_at(datetime(2026, 12, 4, 15, 5)) == 'FINAL'
+          run()
+          PY
+          python -m py_compile /tmp/v950_scan.py
+          python /tmp/v950_scan.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.scan.outputs.artifact_name }}
+          path: v950-scan/status.json
+          if-no-files-found: error
+          retention-days: 90
+
+  exit:
+    needs: plan
+    if: needs.plan.outputs.exit != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 260
+    concurrency:
+      group: v950-exit-${{ github.ref }}
+      cancel-in-progress: false
+    env:
+      NHPLUG_APP_KEY: ${{ secrets.NAMUH_APP_KEY }}
+      NHPLUG_APP_SECRET: ${{ secrets.NAMUH_APP_SECRET_KEY }}
+      NHPLUG_BASE_URL: https://api.nhplug.com:8443
+      NHPLUG_AUTH_URL: https://api.nhplug.com:8443
+      NHPLUG_RATE_LIMIT: '2'
+      GH_TOKEN: ${{ github.token }}
+      REPOSITORY: ${{ github.repository }}
+      RUN_ID: ${{ github.run_id }}
+      V950_EXIT: ${{ needs.plan.outputs.exit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: pip install 'nhplug==0.4.1' 'exchange-calendars>=4.9,<5' pandas 'PyYAML>=6,<7'
+      - name: Observe and integrate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/v950_exit.py <<'PY'
+          import json, os, re, subprocess, tempfile, time, math, statistics
+          from pathlib import Path
+          from datetime import datetime, date, timedelta
+          from zoneinfo import ZoneInfo
+
+          KST = ZoneInfo('Asia/Seoul')
+          OUT = Path(os.environ.get('V950_OUT','v950-exit'))
+          ENTRY = None
+          SOURCE_RUN = None
+          COST = 0.25  # illustrative round-trip cost, percentage points
+          AM_TIMES = ['09:00', '09:05', '09:15', '09:30', '10:00', '11:00']
+          PM_TIMES = ['12:00', '13:00', '14:00', '15:00', '15:20']
+          TIMES = AM_TIMES + PM_TIMES + ['15:30']
+
+          def now():
+              return datetime.now(KST)
+
+          def gh(*args):
+              return subprocess.check_output(['gh', *args], text=True, timeout=90)
+
+          def number(x):
+              try:
+                  v = float(str(x).replace(',', '').strip())
+                  return v if math.isfinite(v) and v > 0 else None
+              except (ValueError, TypeError):
+                  return None
+
+          def session_date(x):
+              for fmt in ('%Y%m%d', '%Y-%m-%d', '%Y/%m/%d', '%y/%m/%d', '%y%m%d'):
+                  try:
+                      return datetime.strptime(str(x).strip(), fmt).date().isoformat()
+                  except ValueError:
+                      pass
+              return None
+
+          def daily_row(resp, target):
+              rows = resp.get('Output_0', [])
+              if isinstance(rows, dict):
+                  rows = [rows]
+              found = []
+              for r in rows:
+                  if isinstance(r, dict) and session_date(r.get('bsop_date')) == target:
+                      vals = [number(r.get(k)) for k in ('stck_oprc','stck_hgpr','stck_lwpr','stck_clpr')]
+                      if None not in vals and vals[2] <= min(vals[0],vals[3]) <= max(vals[0],vals[3]) <= vals[1]:
+                          found.append(tuple(vals))
+              return found[0] if found and len(set(found)) == 1 else None
+
+          def ret(price, base):
+              return round(100 * (price/base - 1), 4)
+
+          def source():
+              global SOURCE_RUN
+              repo = os.environ['REPOSITORY']
+              branch = os.environ['GITHUB_REF_NAME']
+              prefix = f'jongbe-v950-final-{ENTRY}-'
+              pages = json.loads(gh('api','--paginate','--slurp',
+                                    f'repos/{repo}/actions/artifacts?per_page=100'))
+              artifacts = sorted([a for page in pages for a in page.get('artifacts',[])
+                                  if a['name'].startswith(prefix) and not a.get('expired')],
+                                 key=lambda a:a['created_at'],reverse=True)
+              for a in artifacts:
+                  run = a.get('workflow_run') or {}
+                  run_id = str(run.get('id',''))
+                  if run.get('head_branch') != branch or not run_id.isdigit() or a['name'] != prefix+run_id:
+                      continue
+                  info = json.loads(gh('run','view',run_id,'--repo',repo,'--json','headBranch,conclusion'))
+                  if info != {'headBranch':branch,'conclusion':'success'}:
+                      continue
+                  try:
+                      with tempfile.TemporaryDirectory() as tmp:
+                          gh('run','download',run_id,'--repo',repo,'--name',a['name'],'--dir',tmp)
+                          obj=json.loads((Path(tmp)/'status.json').read_text())
+                      if (obj.get('schema'),obj.get('phase'),obj.get('session'),obj.get('status')) != ('jongbe-v950-v1','FINAL',ENTRY,'OBSERVATION_ONLY'):
+                          continue
+                      if obj.get('attempted') != 100 or obj.get('universe_size') != 100 or not obj.get('read_only') or obj.get('orders_sent') is not False:
+                          continue
+                      rows=obj['candidates']
+                      if not rows or len({x['code'] for x in rows})!=len(rows):
+                          continue
+                      if not all(re.fullmatch(r'\d{6}',x['code']) and type(x['score']) is int and 0<=x['score']<=100 for x in rows):
+                          continue
+                      SOURCE_RUN=run_id
+                      return [{'code':x['code'],'score':x['score'],'type':x['type']} for x in rows]
+                  except (ValueError,KeyError,TypeError,OSError,subprocess.SubprocessError) as e:
+                      print('Candidate artifact rejected:',type(e).__name__,flush=True)
+              return []
+
+          def daily(call, code, target):
+              return daily_row(call('/krstock/quote/v1/currentDaily', {
+                  'market_cd':'KRX','iem_cd':code,'array_cnt':'10','view_main_yn':'Y'}),target)
+
+          def quote(call, code, opening=False):
+              resp = call('/krstock/quote/v1/currentPrice',{'market_cd':'KRX','iem_cd':code})
+              r = resp.get('Output_0')
+              if isinstance(r,list):
+                  r = r[0] if r else None
+              if not isinstance(r,dict) or number(r.get('acml_vol')) is None:
+                  return None
+              # KRX quote source has no verified exchange timestamp in this pilot.
+              return number(r.get('stck_oprc' if opening else 'stck_prpr'))
+
+          def save(name, obj):
+              OUT.mkdir(exist_ok=True)
+              p = OUT / (name+'.json')
+              temp = p.with_suffix('.tmp')
+              temp.write_text(json.dumps(obj,ensure_ascii=False,indent=2),encoding='utf8')
+              temp.replace(p)
+
+          def summary(lines):
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf8') as f:
+                  f.write('\n'.join(lines)+'\n\n')
+
+          def groups(rows):
+              lines=['| 점수 기준 | 유효 수 | 평균 총수익률 | 평균 가정 비용 차감 | 비용 차감 승률 |',
+                     '|---|---:|---:|---:|---:|']
+              for threshold in (0,60,75,85):
+                  rr=[r['return_pct'] for r in rows if r.get('return_pct') is not None and r['score']>=threshold]
+                  if rr:
+                      lines.append(f'| {threshold}+ | {len(rr)} | {statistics.mean(rr):.2f}% | {statistics.mean(rr)-COST:.2f}% | {100*sum(x>COST for x in rr)/len(rr):.1f}% |')
+                  else:
+                      lines.append(f'| {threshold}+ | 0 | - | - | - |')
+              return lines
+
+          def collect(call, candidates, bases, label, target, mode):
+              rows=[]
+              start=now()
+              for c in candidates:
+                  code=c['code']; row=dict(c,return_pct=None)
+                  if code not in bases:
+                      row['error']='NO_ENTRY_CLOSE'
+                  else:
+                      try:
+                          if mode=='close':
+                              bar=daily(call,code,target)
+                              if bar is None:
+                                  raise ValueError('No exact target daily bar')
+                              o,h,l,p=bar
+                              row.update(day_high_pct=ret(h,bases[code]),day_low_pct=ret(l,bases[code]))
+                          else:
+                              p=quote(call,code,opening=label=='09:00')
+                              if p is None:
+                                  raise ValueError('Invalid quote')
+                          row['return_pct']=ret(p,bases[code])
+                          row['net_assumed_pct']=round(row['return_pct']-COST,4)
+                      except Exception as e:
+                          row['error']=type(e).__name__
+                  row['observed_kst']=now().isoformat()
+                  rows.append(row)
+                  time.sleep(.6)
+              rec={'entry_session':ENTRY,'exit_session':target,'source_run':SOURCE_RUN,'label':label,
+                   'mode':mode,'cost_assumption_pct':COST,'started_kst':start.isoformat(),
+                   'completed_kst':now().isoformat(),'rows':rows,'orders_sent':False}
+              save('snapshot-'+label.replace(':',''),rec)
+              valid=sum(r['return_pct'] is not None for r in rows)
+              summary([f'### V9.5 {label} / {valid}/{len(rows)} 유효',
+                       f'- 실제 조회: {start:%H:%M:%S} ~ {now():%H:%M:%S} KST',
+                       '- 가상 매수가: 전 거래일 KRX 확정 종가 / 실제 체결 아님',
+                       '- 비용 0.25%p 가정, 종목별 조회 시각 차이 있음', '', *groups(rows)])
+              print(f'{label}: {valid}/{len(rows)} valid',flush=True)
+              return rec
+
+          def load_snapshots(target,candidates):
+              repo=os.environ['REPOSITORY']
+              expected={c['code']:c['score'] for c in candidates}
+              seen={}
+              runs=json.loads(gh('run','list','--repo',repo,'--workflow','v950-integrated.yml',
+                                 '--branch',os.environ['GITHUB_REF_NAME'],'--status','success','--limit','30',
+                                 '--json','databaseId,createdAt'))
+              for run in runs:
+                  if len(seen)==len(AM_TIMES)+len(PM_TIMES):
+                      break
+                  if datetime.fromisoformat(run['createdAt'].replace('Z','+00:00')).astimezone(KST).date().isoformat()!=target:
+                      continue
+                  try:
+                      with tempfile.TemporaryDirectory() as tmp:
+                          gh('run','download',str(run['databaseId']),'--repo',repo,
+                             '--pattern','jongbe-v950-exit-*','--dir',tmp)
+                          for p in Path(tmp).rglob('snapshot-*.json'):
+                              obj=json.loads(p.read_text())
+                              label=obj.get('label')
+                              if (label not in AM_TIMES+PM_TIMES or label in seen
+                                  or obj.get('entry_session')!=ENTRY or obj.get('exit_session')!=target
+                                  or obj.get('source_run')!=SOURCE_RUN or obj.get('mode')!='quote'
+                                  or obj.get('cost_assumption_pct')!=COST):
+                                  continue
+                              rows=obj['rows']
+                              if len(rows)!=len(expected) or {r['code']:r['score'] for r in rows}!=expected:
+                                  continue
+                              seen[label]=obj
+                              save('snapshot-'+label.replace(':',''),obj)
+                  except Exception as e:
+                      print('Prior snapshot read error:',type(e).__name__,flush=True)
+              return list(seen.values())
+
+          def selftest():
+              assert session_date('26/12/08')=='2026-12-08'
+              assert ret(103,100)==3
+              assert number('0') is None
+              resp={'Output_0':[{'bsop_date':'20261208','stck_oprc':'100','stck_hgpr':'110','stck_lwpr':'90','stck_clpr':'105'}]}
+              assert daily_row(resp,'2026-12-08')==(100,110,90,105)
+              assert daily_row(resp,'2026-12-09') is None
+              assert len(groups([{'score':85,'return_pct':1}]))==6
+              print('V940 SELFTEST PASS',flush=True)
+
+          def main():
+              global ENTRY
+              selftest()
+              import exchange_calendars as ec
+              cal=ec.get_calendar('XKRX')
+              t=now(); today=t.date().isoformat(); hh=t.strftime('%H:%M')
+              requested=os.environ.get('V950_EXIT','SELFTEST')
+              def skip(reason):
+                  save('status',{'status':'SKIPPED','reason':reason,'session':today,'orders_sent':False})
+                  summary(['### V9.5 조회 건너뜀', f'- {reason}', '- 실제 주문 없음'])
+              if requested=='SELFTEST':
+                  skip('SELFTEST_ONLY: 기본 검사 통과')
+                  return
+              if not cal.is_session(today):
+                  skip('휴장일')
+                  return
+              if '08:30'<=hh<'11:02':
+                  actual='morning'
+              elif '11:40'<=hh<'15:20':
+                  actual='afternoon'
+              elif hh>='17:00':
+                  actual='baseline' if requested=='baseline' else 'close'
+              else:
+                  actual=None
+              if actual is None or (requested!='auto' and requested!=actual):
+                  skip(f'시간 조건 불충족: 요청 {requested}, 현재 {hh}')
+                  return
+              mode=actual
+              ENTRY=today if mode=='baseline' else cal.previous_session(today).date().isoformat()
+              target=cal.next_session(ENTRY).date().isoformat()
+              candidates=source()
+              if not candidates:
+                  skip(f'검증할 FINAL 후보 없음: {ENTRY}')
+                  return
+
+              from nhplug import call
+              bases={}; errors={}
+              for c in candidates:
+                  code=c['code']
+                  try:
+                      bar=daily(call,code,ENTRY)
+                      if bar is None:
+                          raise ValueError('No exact entry daily bar')
+                      bases[code]=bar[3]
+                  except Exception as e:
+                      errors[code]=type(e).__name__
+                  time.sleep(.6)
+              # Keep raw prices in memory only; public artifact contains validity and returns.
+              save('baseline',{'entry_session':ENTRY,'exit_session':target,'source_run':SOURCE_RUN,
+                              'mode':mode,'candidates':candidates,'valid_codes':list(bases),
+                              'errors':errors,'orders_sent':False})
+              summary(['### V9.5 FINAL 후보 및 기준 종가 확인',f'- 후보: {len(candidates)} / 기준 종가 유효: {len(bases)}',
+                       f'- 기준일: {ENTRY} / 검증일: {target}',f'- 누락: {len(errors)} / 모드: {mode}',
+                       '- 원시 가격 공개 저장 없음 / 실제 주문 없음'])
+              if not bases:
+                  raise RuntimeError('No valid entry close')
+              if mode=='baseline':
+                  return
+              if mode=='close':
+                  close=collect(call,candidates,bases,'15:30',target,'close')
+                  snaps=load_snapshots(target,candidates)+[close]
+                  analyze(candidates,snaps,TIMES,target,'full-day')
+                  return
+              slots=AM_TIMES if mode=='morning' else PM_TIMES
+              snaps=[]
+              for label in slots:
+                  h,m=map(int,label.split(':'))
+                  when=datetime.combine(date.fromisoformat(target),datetime.min.time(),tzinfo=KST).replace(hour=h,minute=m)
+                  # Opening value is retrieved from open field after opening, not a 09:00 tick.
+                  if label=='09:00':
+                      when+=timedelta(seconds=30)
+                  delay=(when-now()).total_seconds()
+                  if delay < -120:
+                      continue
+                  if delay>0:
+                      time.sleep(delay)
+                  snaps.append(collect(call,candidates,bases,label,target,'quote'))
+              analyze(candidates,snaps,slots,target,mode)
+
+          def analyze(candidates,snaps,slots,target,mode):
+              snaps.sort(key=lambda x:x['label'])
+              missed=[label for label in slots if not any(s['label']==label for s in snaps)]
+              out=[]
+              for c in candidates:
+                  samples=[(s['label'],r) for s in snaps for r in s['rows'] if r['code']==c['code'] and r['return_pct'] is not None]
+                  if not samples:
+                      continue
+                  hi=max(samples,key=lambda x:x[1]['return_pct']); lo=min(samples,key=lambda x:x[1]['return_pct'])
+                  peak=None; dd=0
+                  for _,r in samples:
+                      value=r['return_pct']
+                      peak=value if peak is None else max(peak,value)
+                      dd=min(dd,100*((1+value/100)/(1+peak/100)-1))
+                  rules={}
+                  for take,stop in ((2,-2),(3,-2),(5,-2)):
+                      hit=next(((l,r) for l,r in samples if r['return_pct']>=take or r['return_pct']<=stop),None)
+                      l,r=hit or samples[-1]
+                      rules[f'TP{take}_SL{abs(stop)}']={'label':l,'return_pct':r['return_pct'],'net_assumed_pct':round(r['return_pct']-COST,4),'threshold_seen':hit is not None}
+                  out.append(dict(c,sampled_high_pct=hi[1]['return_pct'],sampled_high_label=hi[0],
+                                  sampled_low_pct=lo[1]['return_pct'],sampled_low_label=lo[0],
+                                  sampled_peak_drawdown_pct=round(dd,4),rules=rules,sample_count=len(samples)))
+              save(mode+'-analysis',{'entry_session':ENTRY,'exit_session':target,'source_run':SOURCE_RUN,'missed_slots':missed,
+                                      'rows':out,'orders_sent':False,'note':'Sampled observations only; not tick highs or executable fills.'})
+              summary([f'### {mode} 관찰 요약',f'- 기록된 시간대: {len(snaps)}/{len(slots)}',f'- 누락 시간대: {", ".join(missed) or "없음"}',
+                       '- 최고·최저 및 손절/익절은 관측 표본 기준이며 실제 체결 및 장중 극값이 아님.',
+                       '- 누락 시간대가 있으면 결과는 불완전한 표본으로 해석해야 함.'])
+              lines=['### 시간대별 수익률 비교 (75점 이상, 관측값 기준)',
+                     '| 시간 | 유효 수 | 평균 수익률 | 비용 차감 평균 | 비용 차감 승률 |',
+                     '|---|---:|---:|---:|---:|']
+              for snap in snaps:
+                  rr=[r['return_pct'] for r in snap['rows'] if r['score']>=75 and r.get('return_pct') is not None]
+                  if rr:
+                      lines.append(f'| {snap["label"]} | {len(rr)} | {statistics.mean(rr):.2f}% | {statistics.mean(rr)-COST:.2f}% | {100*sum(x>COST for x in rr)/len(rr):.1f}% |')
+                  else:
+                      lines.append(f'| {snap["label"]} | 0 | - | - | - |')
+              summary(lines)
+              if mode=='full-day':
+                  rules=['### 익절·손절 관측 비교 (가정 비용 차감)',
+                         '| 점수 기준 | 조건 | 유효 수 | 평균 | 승률 | 조건 관측 |',
+                         '|---|---|---:|---:|---:|---:|']
+                  for threshold in (0,60,75,85):
+                      for key in ('TP2_SL2','TP3_SL2','TP5_SL2'):
+                          # Only candidates with all observation slots are comparable.
+                          rr=[r['rules'][key] for r in out if r['score']>=threshold and r['sample_count']==len(slots)]
+                          if not rr:
+                              rules.append(f'| {threshold}+ | {key} | 0 | - | - | - |')
+                              continue
+                          vals=[r['net_assumed_pct'] for r in rr]
+                          rules.append(f'| {threshold}+ | {key} | {len(rr)} | {statistics.mean(vals):.2f}% | {100*sum(x>0 for x in vals)/len(vals):.1f}% | {sum(r["threshold_seen"] for r in rr)} |')
+                  summary(['- 전 시간대 유효 표본만 조건별 비교. 실제 체결 성과 아님.',*rules])
+
+          if __name__=='__main__':
+              main()
+          PY
+          python -m py_compile /tmp/v950_exit.py
+          if [[ "$V950_EXIT" == endofday ]] || [[ "$V950_EXIT" == auto && "$(TZ=Asia/Seoul date +%H)" -ge 17 ]]; then
+            result=0
+            V950_EXIT=close V950_OUT=v950-exit/close python -u /tmp/v950_exit.py || result=1
+            V950_EXIT=baseline V950_OUT=v950-exit/baseline python -u /tmp/v950_exit.py || result=1
+            exit "$result"
+          else
+            V950_OUT=v950-exit/observation python -u /tmp/v950_exit.py
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jongbe-v950-exit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: v950-exit/**/*.json
+          if-no-files-found: warn
+          retention-days: 90
+
+# V9.5 integrated selftest
