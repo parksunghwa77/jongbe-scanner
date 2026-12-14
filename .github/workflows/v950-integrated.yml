@@ -1,5 +1,5 @@
 name: Jongbe V9.5 integrated observation (test only)
-# Intraday test 2026-12-14
+# V9.5.1 independent run and comparison fix (2026-12-14)
 # This file is a proposed test workflow, not an order engine.
 # Scheduled workflows run only on the default branch; test with push on v9.5-test.
 on:
@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Selftest, scan, or exit (strict KST time windows)'
+        description: 'Select exact phase or selftest (strict KST time windows)'
         type: choice
-        options: [selftest, scan, exit]
+        options: [selftest, first, second, final, morning, afternoon, endofday, scan, exit]
         default: selftest
   schedule:
     - cron: '30 23 * * 0-4'
@@ -45,6 +45,8 @@ jobs:
           import os
           event=os.environ['EVENT']
           scan=exit_mode=''
+          if int(os.environ.get('GITHUB_RUN_ATTEMPT','1')) != 1:
+              raise SystemExit('새 실행 필요: Re-run을 사용하지 말고 새 커밋 또는 Run workflow를 사용하세요. 이전 실행의 파일은 GitHub에서 삭제될 수 있습니다.')
           if event=='schedule':
               mapping={'30 23 * * 0-4':('', 'morning'), '40 2 * * 1-5':('', 'afternoon'),
                        '30 5 * * 1-5':('FIRST',''), '50 5 * * 1-5':('SECOND',''),
@@ -52,17 +54,25 @@ jobs:
               scan,exit_mode=mapping[os.environ['CRON']]
           else:
               msg=os.environ.get('MESSAGE','').lower()
-              mode=os.environ.get('INPUT','') if event=='workflow_dispatch' else ('scan' if '[scan]' in msg else 'exit' if '[exit]' in msg else 'selftest')
-              if mode=='scan': scan='AUTO'
-              elif mode=='exit': exit_mode='auto'
-              else: scan='SELFTEST'; exit_mode='SELFTEST'
+              modes={'first':('FIRST',''), 'second':('SECOND',''), 'final':('FINAL',''),
+                     'morning':('','morning'), 'afternoon':('','afternoon'), 'endofday':('','endofday'),
+                     'scan':('AUTO',''), 'exit':('','auto'), 'selftest':('SELFTEST','SELFTEST')}
+              if event=='workflow_dispatch':
+                  mode=os.environ.get('INPUT','selftest')
+              else:
+                  selected=[k for k in modes if '['+k+']' in msg]
+                  if len(selected)>1:
+                      raise SystemExit('Choose exactly one phase tag')
+                  mode=selected[0] if selected else 'selftest'
+              scan,exit_mode=modes[mode]
+          print(f'Requested scan={scan or "-"}, exit={exit_mode or "-"}; use a fresh run per phase')
           with open(os.environ['GITHUB_OUTPUT'],'a') as f:
               f.write(f'scan={scan}\nexit={exit_mode}\n')
           PY
 
   scan:
     needs: plan
-    if: needs.plan.outputs.scan != ''
+    if: github.run_attempt == 1 && needs.plan.outputs.scan != ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
@@ -165,7 +175,14 @@ jobs:
                   for a in items:
                       try:
                           run = a.get('workflow_run') or {}
-                          if run.get('head_branch') != os.environ['GITHUB_REF_NAME']:
+                          branch = os.environ['GITHUB_REF_NAME']
+                          run_id = str(run.get('id',''))
+                          if (run.get('head_branch') != branch or not run_id.isdigit()
+                              or run_id == os.environ['RUN_ID'] or a['name'] != prefix+run_id):
+                              continue
+                          info = json.loads(gh(['run','view',run_id,'--repo',repo,
+                                                '--json','headBranch,conclusion']))
+                          if info != {'headBranch':branch,'conclusion':'success'}:
                               continue
                           with tempfile.TemporaryDirectory() as d:
                               gh(['run', 'download', str(run['id']), '--repo', repo,
@@ -176,8 +193,15 @@ jobs:
                                   and obj.get('phase') == phase
                                   and obj.get('status') == 'OBSERVATION_ONLY'
                                   and obj.get('universe_size') == len(CODES)
-                                  and obj.get('universe') == CODES):
-                                  return obj, 'OK'
+                                  and obj.get('universe') == CODES
+                                  and obj.get('attempted') == len(CODES)
+                                  and obj.get('read_only') is True
+                                  and obj.get('orders_sent') is False):
+                                  rows = obj.get('candidates')
+                                  if (not isinstance(rows,list) or len(rows) != len({x['code'] for x in rows})
+                                      or not all(x['code'] in CODES and type(x['score']) is int and 0 <= x['score'] <= 100 for x in rows)):
+                                      continue
+                                  return obj, 'OK run='+run_id
                       except Exception as e:
                           print('Artifact read error:', type(e).__name__)
                   return None, 'NO_VALID_ARTIFACT'
@@ -297,16 +321,23 @@ jobs:
 
               snapshots = {phase: record}
               errors = {}
+              comparison_sources = {phase: 'run='+os.environ['RUN_ID']}
               for p in ['FIRST', 'SECOND']:
                   if p == phase:
                       break
                   obj, reason = previous(today, p)
                   if obj is not None:
                       snapshots[p] = obj
+                      comparison_sources[p] = reason
+                      lines.append(f'- {p} 기록 연결 성공: {reason}')
                   else:
                       errors[p] = reason
                       lines.append(f'- {p} 기록 확인 실패: {reason}')
               record['comparison_errors'] = errors
+              record['comparison_sources'] = comparison_sources
+              lines.append(f"- 단계 연결: {len(snapshots)}/{['FIRST','SECOND','FINAL'].index(phase)+1}")
+              if errors:
+                  lines.append('- 연결 누락: 완전한 단계별 비교로 해석하지 마세요.')
               if phase != 'FIRST':
                   maps = {p: {x['code']: x['score'] for x in obj['candidates']}
                           for p, obj in snapshots.items()}
@@ -345,7 +376,7 @@ jobs:
 
   exit:
     needs: plan
-    if: needs.plan.outputs.exit != ''
+    if: github.run_attempt == 1 && needs.plan.outputs.exit != ''
     runs-on: ubuntu-latest
     timeout-minutes: 260
     concurrency:
