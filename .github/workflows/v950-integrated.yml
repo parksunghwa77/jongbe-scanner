@@ -477,7 +477,7 @@ jobs:
               return number(r.get('stck_oprc' if opening else 'stck_prpr'))
 
           def save(name, obj):
-              OUT.mkdir(exist_ok=True)
+              OUT.mkdir(parents=True, exist_ok=True)
               p = OUT / (name+'.json')
               temp = p.with_suffix('.tmp')
               temp.write_text(json.dumps(obj,ensure_ascii=False,indent=2),encoding='utf8')
