@@ -762,4 +762,3 @@ jobs:
           if-no-files-found: warn
           retention-days: 90
 
-[scan] V9.5.1 FIRST test 2026-12-16
